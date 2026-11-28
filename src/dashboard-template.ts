@@ -11,19 +11,134 @@ const html = `<!doctype html>
 <section class="section"><h2 class="watch">Priority Watch — BUY Permission Nahi</h2></section><div id="watch" class="grid"></div>
 <section class="section"><h2>Ranked Market View</h2></section><div id="ranked" class="grid"></div></section>
 </main><script>
-const SUPABASE_URL=__SUPABASE_URL__;const ANON_KEY=__ANON_KEY__;const STALE_SECONDS=1800;let session=JSON.parse(localStorage.getItem('psx_cloud_session')||'null');
+const SUPABASE_URL=__SUPABASE_URL__;const ANON_KEY=__ANON_KEY__;const STALE_SECONDS=1800;let session=null, refreshInFlight=null, loading=false;
+try{session=JSON.parse(localStorage.getItem('psx_cloud_session')||'null')}catch{}
+function clearActive(){ $('readyCount').textContent='0'; $('ready').replaceChildren() }
+function saveSession(value){
+    session=value;
+    try{if(value)localStorage.setItem('psx_cloud_session',JSON.stringify(value));else localStorage.removeItem('psx_cloud_session')}catch{}
+    setMode(Boolean(value?.access_token));
+    if(!value)clearActive();
+}
 const $=id=>document.getElementById(id);const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function setMode(logged){$('login').classList.toggle('hidden',logged);$('app').classList.toggle('hidden',!logged);$('logout').classList.toggle('hidden',!logged)}
-async function api(path,options={}){const headers={apikey:ANON_KEY,'content-type':'application/json',...(options.headers||{})};if(session?.access_token)headers.authorization='Bearer '+session.access_token;const r=await fetch(SUPABASE_URL+path,{...options,headers});if(r.status===401){session=null;localStorage.removeItem('psx_cloud_session');setMode(false);throw new Error('Session expired. Dobara login karein.')}const t=await r.text();if(!r.ok)throw new Error(t||('HTTP '+r.status));return t?JSON.parse(t):null}
-async function login(){try{$('loginError').textContent='';const data=await api('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email:$('email').value.trim(),password:$('password').value})});session=data;localStorage.setItem('psx_cloud_session',JSON.stringify(data));setMode(true);await load()}catch(e){$('loginError').textContent='Login failed: '+e.message}}
+async function send(path, options={}, accessToken){
+    const headers={apikey:ANON_KEY,'content-type':'application/json'};
+    if(accessToken)headers.authorization='Bearer '+accessToken;
+    const response=await fetch(SUPABASE_URL+path,{...options,headers,cache:'no-store',signal:AbortSignal.timeout(12000)});
+    const result=await response.json().catch(()=>null);
+    if(!response.ok){const error=new Error(result?.msg||result?.message||('HTTP '+response.status));error.status=response.status;throw error}
+    return result;
+}
+async function refreshSession(){
+    if(refreshInFlight)return refreshInFlight;
+    const current=session;
+    if(!current?.refresh_token){saveSession(null);throw new Error('Session expired. Dobara login karein.')}
+    refreshInFlight=(async()=>{
+        try{
+            const updated=await send('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:JSON.stringify({refresh_token:current.refresh_token})});
+            if(session!==current)throw new Error('Login state changed');
+            if(!updated?.access_token)throw new Error('Refresh response was incomplete');
+            saveSession(updated);
+            return updated;
+        }catch(error){
+            if(session===current && [400,401,403].includes(error.status)){saveSession(null);$('loginError').textContent='Session expired. Dobara login karein.'}
+            throw error;
+        }
+    })();
+    try{return await refreshInFlight}finally{refreshInFlight=null}
+}
+async function readSnapshot(){
+    if(session?.expires_at && session.expires_at <= Date.now()/1000+60)await refreshSession();
+    const endpoint='/rest/v1/cloud_scanner_latest?select=revision,generated_at,published_at,payload&singleton_id=eq.1&limit=1';
+    const token=session?.access_token;
+    if(!token)throw new Error('Login required');
+    let activeToken=token;
+    let result;
+    try{result=await send(endpoint,{},activeToken)}
+    catch(error){
+        if(error.status!==401||session?.access_token!==activeToken)throw error;
+        activeToken=(await refreshSession()).access_token;
+        result=await send(endpoint,{},activeToken);
+    }
+    if(session?.access_token!==activeToken)throw new Error('Login state changed');
+    return result;
+}
+async function login(){
+    const button=$('loginButton');
+    button.disabled=true;
+    try{
+        $('loginError').textContent='';
+        const data=await send('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email:$('email').value.trim(),password:$('password').value})});
+        if(!data?.access_token)throw new Error('Login response was incomplete');
+        $('password').value='';
+        saveSession(data);
+        await load();
+    }catch(error){$('loginError').textContent='Login failed: '+error.message}
+    finally{button.disabled=false}
+}
 function n(v,d=2){const x=Number(v);return Number.isFinite(x)?x.toFixed(d):'—'}
 function compact(v){const x=Number(v);return v!==null&&v!==undefined&&Number.isFinite(x)?new Intl.NumberFormat('en-PK',{notation:'compact',maximumFractionDigits:1}).format(x):'—'}
 function historyLines(rows,metric){const list=Array.isArray(rows)?rows.slice(0,10):[];if(!list.length)return '<div class="session-empty">10-session evidence available nahi.</div>';return list.map(x=>{const value=metric==='close'?'Rs '+n(x.close):compact(x[metric]);const change=metric==='close'&&x.changePercent!==null&&x.changePercent!==undefined?n(x.changePercent)+'%':'';return '<div class="session-line"><span>'+esc(x.date)+'</span><b>'+esc(value)+'</b><span class="'+(Number(x.changePercent)<0?'reject':'buy')+'">'+esc(change)+'</span></div>'}).join('')}
 function popover(label,value,rows,metric){return '<details class="evidence-popover"><summary aria-label="'+esc(label)+' ki last 10 sessions">'+esc(value)+'</summary><div class="session-panel"><b>'+esc(label)+' — Last 10 Sessions</b>'+historyLines(rows,metric)+'</div></details>'}
-function card(r,type,evidence){const cls=type==='ready'?'buy':type==='watch'?'watch':'';const label=type==='ready'?'BUY AUTHORIZED':type==='watch'?'WATCH — NO BUY':'RANKED ONLY';const rows=evidence?.[String(r.symbol||'').toUpperCase()]||[];const latest=rows[0]||{};return '<article class="card"><div class="row"><span class="symbol '+cls+'">'+esc(r.symbol)+'</span><span class="pill">'+esc(label)+'</span></div><div class="row"><span>Last Close</span><b>'+popover('Last Close','Rs '+n(r.price??r.close),rows,'close')+'</b></div><div class="row"><span>Day</span><b class="'+(Number(r.dayChangePercent)<0?'reject':'buy')+'">'+n(r.dayChangePercent)+'%</b></div><div class="row"><span>Volume</span><b>'+popover('Volume',compact(latest.volume??r.dailyVolume),rows,'volume')+'</b></div><div class="row"><span>Trades</span><b>'+popover('Trades',compact(latest.trades??r.trades),rows,'trades')+'</b></div><div class="row"><span>Score</span><b>'+n(r.scannerScore,0)+'</b></div><div class="row"><span>Stop / T1</span><b>'+n(r.stopLoss)+' / '+n(r.target1)+'</b></div><div class="row"><span>Volume Ratio</span><b>'+n(r.volumeRatio)+'</b></div><p class="reason">'+esc(r.reason||r.intradayQualityReason||'Evidence available in full snapshot.')+'</p></article>'}
-function renderRows(id,rows,type,limit,evidence){const list=Array.isArray(rows)?rows.slice(0,limit):[];$(id).innerHTML=list.length?list.map(r=>card(r,type,evidence)).join(''):'<div class="empty">Is category mein abhi koi candidate nahi.</div>'}
-async function load(){try{const rows=await api('/rest/v1/cloud_scanner_latest?select=revision,generated_at,published_at,payload&singleton_id=eq.1&limit=1');if(!rows?.length)throw new Error('Abhi cloud snapshot publish nahi hua.');const s=rows[0].payload;const age=Math.max(0,(Date.now()-Date.parse(s.generatedAt||rows[0].generated_at))/1000);const readiness=String(s.marketState?.readiness||'UNKNOWN');const stale=age>STALE_SECONDS;const incomplete=!s.marketDate||readiness==='PARTIAL'||readiness==='UNKNOWN';const buyBlocked=stale||incomplete;$('freshness').className='banner '+(buyBlocked?'stale':'fresh');$('freshness').textContent=stale?'STALE SNAPSHOT — BUY PERMISSION BLOCKED. Fresh scan ka intezar karein.':incomplete?'PARTIAL SNAPSHOT — BUY PERMISSION BLOCKED. Historical ya market evidence incomplete hai.':'FRESH GOVERNED SNAPSHOT — phir bhi sirf Entry Ready ko execution candidate samjhein.';$('marketDate').textContent='Market: '+(s.marketDate||'—')+' | '+readiness;$('generated').textContent='Generated: '+new Date(s.generatedAt||rows[0].generated_at).toLocaleString()+' | Cloud revision '+rows[0].revision;$('readyCount').textContent=buyBlocked?0:(s.marketState?.executableBuyCount??0);$('watchCount').textContent=s.marketState?.priorityWatchCount??0;$('rejectCount').textContent=s.marketState?.rejectedCount??0;const evidence=s.sessionEvidence||{};renderRows('ready',buyBlocked?[]:s.entryReady,'ready',20,evidence);renderRows('watch',s.priorityWatch,'watch',20,evidence);renderRows('ranked',s.ranked,'ranked',20,evidence)}catch(e){$('freshness').className='banner stale';$('freshness').textContent='Cloud data unavailable — BUY PERMISSION BLOCKED: '+e.message}}
-$('loginButton').onclick=login;$('refresh').onclick=load;$('logout').onclick=async()=>{try{await api('/auth/v1/logout',{method:'POST'})}catch{}session=null;localStorage.removeItem('psx_cloud_session');setMode(false)};setMode(Boolean(session?.access_token));if(session?.access_token)load();
+function card(r,type,evidence,marketDate){const cls=type==='ready'?'buy':type==='watch'?'watch':'';const label=type==='ready'?'BUY AUTHORIZED':type==='watch'?'WATCH — NO BUY':'RANKED ONLY';const rows=evidence?.[String(r.symbol||'').toUpperCase()]||[];const latest=rows.find(item=>item.date===marketDate)||{};return '<article class="card"><div class="row"><span class="symbol '+cls+'">'+esc(r.symbol)+'</span><span class="pill">'+esc(label)+'</span></div><div class="row"><span>Last Close</span><b>'+popover('Last Close','Rs '+n(r.price??r.close),rows,'close')+'</b></div><div class="row"><span>Day</span><b class="'+(Number(r.dayChangePercent)<0?'reject':'buy')+'">'+n(r.dayChangePercent)+'%</b></div><div class="row"><span>Volume</span><b>'+popover('Volume',compact(latest.volume??r.dailyVolume),rows,'volume')+'</b></div><div class="row"><span>Trades</span><b>'+popover('Trades',compact(latest.trades),rows,'trades')+'</b></div><div class="row"><span>Score</span><b>'+n(r.scannerScore,0)+'</b></div><div class="row"><span>Stop / T1</span><b>'+n(r.stopLoss)+' / '+n(r.target1)+'</b></div><div class="row"><span>Volume Ratio</span><b>'+n(r.volumeRatio)+'</b></div><p class="reason">'+esc(r.reason||r.intradayQualityReason||'Evidence available in full snapshot.')+'</p></article>'}
+function renderRows(id,rows,type,limit,evidence,marketDate){const list=Array.isArray(rows)?rows.slice(0,limit):[];$(id).innerHTML=list.length?list.map(r=>card(r,type,evidence,marketDate)).join(''):'<div class="empty">Is category mein abhi koi candidate nahi.</div>'}
+async function load(){
+    if(!session?.access_token || loading)return;
+    loading=true;
+    $('refresh').disabled=true;
+    try{
+        const rows=await readSnapshot();
+        if(!session?.access_token)return;
+        if(!rows?.length)throw new Error('Abhi cloud snapshot publish nahi hua.');
+        const record=rows[0], s=record.payload;
+        if(!s || typeof s!=='object')throw new Error('Cloud snapshot invalid hai.');
+        const generatedAt=Date.parse(s.generatedAt||record.generated_at);
+        const age=(Date.now()-generatedAt)/1000;
+        const readiness=String(s.marketState?.readiness||'UNKNOWN');
+        const stale=!Number.isFinite(age)||age< -60||age>STALE_SECONDS;
+        const incomplete=!s.marketDate||readiness==='PARTIAL'||readiness==='UNKNOWN';
+        const buyBlocked=stale||incomplete;
+        $('freshness').className='banner '+(buyBlocked?'stale':'fresh');
+        $('freshness').textContent=stale?'STALE SNAPSHOT — BUY PERMISSION BLOCKED. Fresh scan ka intezar karein.':
+            incomplete?'PARTIAL SNAPSHOT — BUY PERMISSION BLOCKED. Historical ya market evidence incomplete hai.':
+                'FRESH GOVERNED SNAPSHOT — phir bhi sirf Entry Ready ko execution candidate samjhein.';
+        $('marketDate').textContent='Market: '+(s.marketDate||'—')+' | '+readiness;
+        const published=Date.parse(record.published_at) || generatedAt;
+        $('generated').textContent='Published: '+new Date(published).toLocaleString('en-PK',{timeZone:'Asia/Karachi'})+
+            ' PKT | Cloud revision '+record.revision;
+        $('readyCount').textContent=buyBlocked?0:(s.marketState?.executableBuyCount??0);
+        $('watchCount').textContent=s.marketState?.priorityWatchCount??0;
+        $('rejectCount').textContent=s.marketState?.rejectedCount??0;
+        const openCards=[...document.querySelectorAll('details[open]')].map(item=>[item.closest('.grid')?.id,
+            item.closest('.card')?.querySelector('.symbol')?.textContent,item.querySelector('summary')?.getAttribute('aria-label')]);
+        const evidence=s.sessionEvidence||{};
+        renderRows('ready',buyBlocked?[]:s.entryReady,'ready',20,evidence,s.marketDate);
+        renderRows('watch',s.priorityWatch,'watch',20,evidence,s.marketDate);
+        renderRows('ranked',s.ranked,'ranked',20,evidence,s.marketDate);
+        for(const detail of document.querySelectorAll('.grid details')){
+            const key=[detail.closest('.grid')?.id,detail.closest('.card')?.querySelector('.symbol')?.textContent,
+                detail.querySelector('summary')?.getAttribute('aria-label')];
+            if(openCards.some(saved=>saved.every((value,index)=>value===key[index])))detail.open=true;
+        }
+    }catch(error){
+        clearActive();
+        $('freshness').className='banner stale';
+        $('freshness').textContent='Cloud data unavailable — BUY PERMISSION BLOCKED: '+error.message;
+    }finally{loading=false;$('refresh').disabled=false}
+}
+$('loginButton').onclick=login;
+$('refresh').onclick=load;
+$('logout').onclick=async()=>{
+    const accessToken=session?.access_token;
+    saveSession(null);
+    try{if(accessToken)await send('/auth/v1/logout',{method:'POST'},accessToken)}catch{}
+};
+setMode(Boolean(session?.access_token));
+load();
+window.addEventListener('online',load);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
+setInterval(()=>{if(!document.hidden)load()},60000);
 </script></body></html>`;
 
 Deno.serve(() => {
